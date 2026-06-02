@@ -1,0 +1,226 @@
+name: Quality Gate
+
+on:
+  pull_request:
+    branches: [main, master, develop]
+  push:
+    branches: [main, master, develop]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ────────────────────────────────────────────────
+  # JOB 1: Detect stack and set environment
+  # ────────────────────────────────────────────────
+  detect-stack:
+    name: Detect Stack
+    runs-on: ubuntu-latest
+    outputs:
+      has_node: ${{ steps.detect.outputs.has_node }}
+      has_java: ${{ steps.detect.outputs.has_java }}
+      has_python: ${{ steps.detect.outputs.has_python }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Detect project stack
+        id: detect
+        run: |
+          echo "has_node=$(test -f package.json && echo true || echo false)" >> $GITHUB_OUTPUT
+          echo "has_java=$(test -f pom.xml || test -f build.gradle && echo true || echo false)" >> $GITHUB_OUTPUT
+          echo "has_python=$(test -f requirements.txt || test -f pyproject.toml && echo true || echo false)" >> $GITHUB_OUTPUT
+
+  # ────────────────────────────────────────────────
+  # JOB 2: Node.js — Lint, Test, Coverage
+  # ────────────────────────────────────────────────
+  node-quality:
+    name: Node.js — Lint & Tests
+    runs-on: ubuntu-latest
+    needs: detect-stack
+    if: needs.detect-stack.outputs.has_node == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint --if-present
+
+      - name: Run tests with coverage
+        run: npm run test:coverage --if-present || npm test -- --coverage --if-present
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-node
+          path: coverage/
+          retention-days: 7
+
+      - name: Check coverage threshold (80%)
+        run: |
+          if [ -f coverage/coverage-summary.json ]; then
+            LINES=$(cat coverage/coverage-summary.json | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['total']['lines']['pct'])")
+            echo "Line coverage: $LINES%"
+            python3 -c "import sys; pct=float('$LINES'); sys.exit(0 if pct >= 80 else 1)" \
+              || (echo "::error::Coverage $LINES% is below the 80% threshold" && exit 1)
+          fi
+
+  # ────────────────────────────────────────────────
+  # JOB 3: Java — Build, Test, Coverage
+  # ────────────────────────────────────────────────
+  java-quality:
+    name: Java — Build & Tests
+    runs-on: ubuntu-latest
+    needs: detect-stack
+    if: needs.detect-stack.outputs.has_java == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: "maven"
+
+      - name: Build and test (Maven)
+        if: hashFiles('pom.xml') != ''
+        run: mvn --batch-mode verify -Pcoverage
+
+      - name: Build and test (Gradle)
+        if: hashFiles('build.gradle') != ''
+        run: ./gradlew test jacocoTestReport
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-java
+          path: |
+            target/site/jacoco/
+            build/reports/jacoco/
+          retention-days: 7
+
+  # ────────────────────────────────────────────────
+  # JOB 4: Python — Lint, Test, Coverage
+  # ────────────────────────────────────────────────
+  python-quality:
+    name: Python — Lint & Tests
+    runs-on: ubuntu-latest
+    needs: detect-stack
+    if: needs.detect-stack.outputs.has_python == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Lint (ruff)
+        run: pip install ruff && ruff check .
+
+      - name: Run tests with coverage
+        run: |
+          pip install pytest pytest-cov
+          pytest --cov=. --cov-report=xml --cov-fail-under=80
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-python
+          path: coverage.xml
+          retention-days: 7
+
+  # ────────────────────────────────────────────────
+  # JOB 5: Secret scanning (all stacks)
+  # ────────────────────────────────────────────────
+  secret-scan:
+    name: Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ────────────────────────────────────────────────
+  # JOB 6: PR Checklist validation
+  # ────────────────────────────────────────────────
+  pr-checklist:
+    name: PR Checklist
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Validate PR description
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number
+            });
+
+            const body = pr.body || '';
+            const warnings = [];
+
+            if (body.trim().length < 100) {
+              warnings.push('PR description is too short (< 100 chars). Use the /analyze-pr prompt to generate a complete description.');
+            }
+            if (!body.includes('## Resumo') && !body.includes('## Summary')) {
+              warnings.push('Missing "## Resumo" section in PR description.');
+            }
+            if (!body.includes('- [')) {
+              warnings.push('Missing checklist items in PR description.');
+            }
+
+            if (warnings.length > 0) {
+              const msg = '### ⚠️ PR Quality Gate Warnings\n\n' +
+                warnings.map(w => `- ${w}`).join('\n') +
+                '\n\n> Tip: Use the `/analyze-pr` Copilot prompt to auto-generate the PR description.';
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: msg
+              });
+            } else {
+              core.info('PR description looks good!');
+            }
+
+  # ────────────────────────────────────────────────
+  # JOB 7: Quality Gate summary
+  # ────────────────────────────────────────────────
+  quality-gate-summary:
+    name: Quality Gate — Summary
+    runs-on: ubuntu-latest
+    needs: [node-quality, java-quality, python-quality, secret-scan]
+    if: always()
+    steps:
+      - name: Evaluate gate result
+        run: |
+          results="${{ needs.node-quality.result }} ${{ needs.java-quality.result }} ${{ needs.python-quality.result }} ${{ needs.secret-scan.result }}"
+          echo "Job results: $results"
+          if echo "$results" | grep -qE '\bfailure\b'; then
+            echo "::error::Quality Gate FAILED — one or more jobs failed."
+            exit 1
+          fi
+          echo "Quality Gate PASSED"
